@@ -13,18 +13,24 @@ function hmacSign(data: string): string {
 	return createHmac("sha256", clientSecret).update(data).digest("base64url");
 }
 
+// String-length guards don't imply byte-length equality once multi-byte chars are
+// allowed (Buffer.from("é").length is 2, "é".length is 1), so a matching char length
+// can still make timingSafeEqual throw. Hashing first fixes the compared size and
+// keeps the comparison constant-time.
+export function secureEquals(a: string, b: string): boolean {
+	const ha = createHash("sha256").update(a, "utf8").digest();
+	const hb = createHash("sha256").update(b, "utf8").digest();
+	return timingSafeEqual(ha, hb);
+}
+
 export function isKnownClientId(id: string): boolean {
-	if (!oauthEnabled || id.length !== clientId.length) return false;
-	return timingSafeEqual(Buffer.from(id), Buffer.from(clientId));
+	if (!oauthEnabled) return false;
+	return secureEquals(id, clientId);
 }
 
 export function validateClientCredentials(id: string, secret: string): boolean {
 	if (!oauthEnabled) return false;
-	if (id.length !== clientId.length || secret.length !== clientSecret.length) return false;
-	return (
-		timingSafeEqual(Buffer.from(id), Buffer.from(clientId)) &&
-		timingSafeEqual(Buffer.from(secret), Buffer.from(clientSecret))
-	);
+	return secureEquals(id, clientId) && secureEquals(secret, clientSecret);
 }
 
 interface StoredCode {
@@ -78,9 +84,10 @@ export function exchangeAuthCode(params: {
 	if (stored.redirectUri !== params.redirectUri) return null;
 	if (stored.clientId !== params.clientId) return null;
 
+	// codeChallenge is attacker-supplied at /authorize and never validated as base64url,
+	// so it can't be assumed ASCII-only — same secureEquals fix as the other comparisons.
 	const expected = createHash("sha256").update(params.codeVerifier).digest("base64url");
-	if (expected.length !== stored.codeChallenge.length) return null;
-	if (!timingSafeEqual(Buffer.from(expected), Buffer.from(stored.codeChallenge))) return null;
+	if (!secureEquals(expected, stored.codeChallenge)) return null;
 
 	return issueAccessToken();
 }
@@ -128,8 +135,7 @@ function verifyJwt(token: string): z.infer<typeof JwtClaimsSchema> | null {
 	const payload = token.slice(dot1 + 1, dot2);
 
 	const expected = hmacSign(headerPayload);
-	if (expected.length !== signature.length) return null;
-	if (!timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null;
+	if (!secureEquals(signature, expected)) return null;
 
 	try {
 		const result = JwtClaimsSchema.safeParse(

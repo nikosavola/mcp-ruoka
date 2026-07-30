@@ -12,6 +12,10 @@ const BASE_URL = "https://www.k-ruoka.fi";
 let context: BrowserContext | null = null;
 let page: Page | null = null;
 let buildNumber: string | null = null;
+// Tracks whether navigateToSite has run this session, regardless of whether
+// extraction succeeded — bounds the re-navigate-on-null-buildNumber retry to
+// once per session instead of once per getPage() call.
+let buildNumberAttempted = false;
 let initPromise: Promise<Page> | null = null;
 let launchPromise: Promise<void> | null = null;
 
@@ -84,6 +88,7 @@ async function navigateToSite(p: Page): Promise<void> {
 			})()
 		`);
 	}
+	buildNumberAttempted = true;
 	logger.info({ buildNumber }, "Build number resolved");
 }
 
@@ -110,8 +115,15 @@ async function doInitialize(): Promise<Page> {
 		page = await context.newPage();
 	}
 
-	// Needed to obtain Cloudflare cookies before API calls work
-	if (!page.url().startsWith(BASE_URL)) {
+	// Needed to obtain Cloudflare cookies before API calls work. Also re-run once
+	// per session if navigation never actually attempted to resolve buildNumber,
+	// so getPage() genuinely guarantees "navigated, and tried to resolve the
+	// build number" rather than silently leaving callers with a missing value.
+	// Bounded by buildNumberAttempted rather than retried on every call: once
+	// extraction fails there's no new information in retrying again immediately,
+	// and unconditional retries would cost a full navigation + Cloudflare wait
+	// per call on paths (like fetchStoresApi) that don't even use buildNumber.
+	if (!page.url().startsWith(BASE_URL) || !buildNumberAttempted) {
 		await navigateToSite(page);
 	}
 
@@ -135,8 +147,21 @@ export async function getPage(): Promise<Page> {
 	return initPromise;
 }
 
-export function getBuildNumber(): string {
-	return buildNumber ?? "30227";
+// Call getPage() first — navigation is what resolves this. There is no
+// hardcoded fallback here; a null return means the build number is genuinely
+// unavailable and callers must decide how to handle that explicitly.
+export function getBuildNumber(): string | null {
+	return buildNumber;
+}
+
+// Read-only state accessors for health checks. Neither initializes anything —
+// unlike getPage()/getContext(), they must never trigger a launch or navigation.
+export function isBrowserLaunched(): boolean {
+	return context !== null;
+}
+
+export function isPageOpen(): boolean {
+	return page !== null && !page.isClosed();
 }
 
 export async function resetSession(): Promise<void> {
@@ -157,6 +182,7 @@ export async function resetSession(): Promise<void> {
 	}
 
 	buildNumber = null;
+	buildNumberAttempted = false;
 }
 
 // Plain function, not a signal handler — the browser module can't see the HTTP

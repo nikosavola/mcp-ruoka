@@ -1,4 +1,4 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -10,19 +10,28 @@ import {
 	isKnownClientId,
 	issueAccessToken,
 	oauthEnabled,
+	secureEquals,
 	validateAccessToken,
 	validateClientCredentials,
 	validateRefreshToken,
 } from "./auth.ts";
 import { warmup as warmupAlko } from "./browser/alko.ts";
 import { warmup as warmupSKaupat } from "./browser/s-kaupat.ts";
-import { closeBrowser, getPage } from "./browser/session.ts";
+import {
+	closeBrowser,
+	getBuildNumber,
+	getPage,
+	isBrowserLaunched,
+	isPageOpen,
+} from "./browser/session.ts";
 import { logger } from "./logger.ts";
 import { registerSearchTool } from "./tools/search.ts";
 import { registerStoresTool } from "./tools/stores.ts";
 
 const logoPath = join(import.meta.dirname, "..", "logo.png");
 const logoDataUri = `data:image/png;base64,${Buffer.from(await Bun.file(logoPath).arrayBuffer()).toString("base64")}`;
+
+const startedAt = Date.now();
 
 // Fly sends SIGTERM on every deploy, so this must always finish (or be cut
 // short) well before Fly's kill_timeout escalates to SIGKILL.
@@ -122,11 +131,7 @@ function startHttpServer() {
 		if (!header?.startsWith("Bearer ")) return false;
 		const token = header.slice(7);
 
-		if (
-			authToken &&
-			token.length === authToken.length &&
-			timingSafeEqual(Buffer.from(token), Buffer.from(authToken))
-		) {
+		if (authToken && secureEquals(token, authToken)) {
 			return true;
 		}
 		return oauthEnabled && validateAccessToken(token);
@@ -136,6 +141,29 @@ function startHttpServer() {
 		const proto = req.headers.get("x-forwarded-proto") ?? "http";
 		const host = req.headers.get("host") ?? `localhost:${port}`;
 		return `${proto}://${host}`;
+	}
+
+	// Unauthenticated so Fly/Docker checks need no token — must therefore never
+	// leak data-dir paths, cookies, or token material. Browser state is a
+	// reported field, not the overall status: the browser is lazily initialized
+	// and pre-warm failures are non-fatal, so a freshly started machine that
+	// hasn't warmed up yet must still report 200 or Fly will restart-loop it.
+	// The only case reported as unhealthy is a drain in progress, since the
+	// process is genuinely refusing new work at that point.
+	function handleHealthz(): Response {
+		if (shuttingDown) {
+			return Response.json({ status: "shutting_down" }, { status: 503 });
+		}
+		return Response.json({
+			status: "ok",
+			uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
+			browser: {
+				launched: isBrowserLaunched(),
+				pageOpen: isPageOpen(),
+				buildNumber: getBuildNumber(),
+			},
+			sessions: transports.size,
+		});
 	}
 
 	function handleOAuthDiscovery(req: Request, url: URL): Response | null {
@@ -182,7 +210,6 @@ function startHttpServer() {
 		if (!isKnownClientId(id)) {
 			return Response.json({ error: "invalid_client" }, { status: 401 });
 		}
-
 		const code = createAuthCode({
 			codeChallenge,
 			codeChallengeMethod,
@@ -261,7 +288,15 @@ function startHttpServer() {
 				);
 			}
 
-			const body = await req.json();
+			let body: unknown;
+			try {
+				body = await req.json();
+			} catch {
+				return Response.json(
+					{ jsonrpc: "2.0", error: { code: -32700, message: "Parse error" }, id: null },
+					{ status: 400 },
+				);
+			}
 			if (!isInitializeRequest(body)) {
 				return Response.json(
 					{ jsonrpc: "2.0", error: { code: -32600, message: "Invalid request" }, id: null },
@@ -309,29 +344,40 @@ function startHttpServer() {
 		port,
 		idleTimeout: 120,
 		async fetch(req: Request): Promise<Response> {
-			const url = new URL(req.url);
-			logger.debug({ method: req.method, path: url.pathname }, "Incoming request");
+			try {
+				const url = new URL(req.url);
+				logger.debug({ method: req.method, path: url.pathname }, "Incoming request");
 
-			if (oauthEnabled) {
-				const oauthResponse = await handleOAuthRoutes(req, url);
-				if (oauthResponse) return oauthResponse;
-			}
+				if (url.pathname === "/healthz") return handleHealthz();
 
-			if (url.pathname === "/logo.png") return new Response(Bun.file(logoPath));
-			if (url.pathname !== "/mcp") return new Response("Not Found", { status: 404 });
-
-			if (!checkAuth(req)) {
-				logger.warn({ method: req.method, path: url.pathname }, "Auth rejected");
-				const headers: Record<string, string> = {};
 				if (oauthEnabled) {
-					const base = getBaseUrl(req);
-					headers["WWW-Authenticate"] =
-						`Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"`;
+					const oauthResponse = await handleOAuthRoutes(req, url);
+					if (oauthResponse) return oauthResponse;
 				}
-				return new Response(null, { status: 401, headers });
-			}
 
-			return handleMcp(req);
+				if (url.pathname === "/logo.png") return new Response(Bun.file(logoPath));
+				if (url.pathname !== "/mcp") return new Response("Not Found", { status: 404 });
+
+				if (!checkAuth(req)) {
+					logger.warn({ method: req.method, path: url.pathname }, "Auth rejected");
+					const headers: Record<string, string> = {};
+					if (oauthEnabled) {
+						const base = getBaseUrl(req);
+						headers["WWW-Authenticate"] =
+							`Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"`;
+					}
+					return new Response(null, { status: 401, headers });
+				}
+
+				return await handleMcp(req);
+			} catch (err) {
+				logger.error({ err }, "Unhandled request error");
+				return new Response("Internal Server Error", { status: 500 });
+			}
+		},
+		error(err) {
+			logger.error({ err }, "Unhandled server error");
+			return new Response("Internal Server Error", { status: 500 });
 		},
 	});
 

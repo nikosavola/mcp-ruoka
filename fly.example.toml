@@ -15,6 +15,17 @@ kill_timeout = '20s'
   auto_start_machines = true
   min_machines_running = 0
 
+  # Health checks generate traffic. Verify Fly counts check requests as
+  # activity before relying on this alongside auto_stop_machines = 'suspend'
+  # and min_machines_running = 0 — if it does, the machine may never suspend
+  # and scale-to-zero stops working.
+  [[http_service.checks]]
+    interval = '30s'
+    timeout = '5s'
+    grace_period = '60s'
+    method = 'GET'
+    path = '/healthz'
+
 [[vm]]
   memory = '1gb'
   cpu_kind = 'shared'
