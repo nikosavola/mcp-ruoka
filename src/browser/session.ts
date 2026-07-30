@@ -18,6 +18,28 @@ let launchPromise: Promise<void> | null = null;
 const dataDir =
 	process.env.BROWSER_DATA_DIR ?? join(import.meta.dirname, "..", "..", ".browser-data");
 
+// Tuned for a 1GB shared-CPU Fly VM. No --no-sandbox: the Dockerfile runs as
+// a non-root user specifically so the sandbox can stay intact.
+const CHROMIUM_ARGS = [
+	"--disable-dev-shm-usage", // /dev/shm defaults to 64MB in Docker; this redirects renderer shared memory to /tmp
+	"--disable-gpu",
+	"--no-zygote", // fewer processes, matters on a 1-CPU VM
+	"--disable-background-timer-throttling",
+	"--disable-backgrounding-occluded-windows",
+	"--disable-renderer-backgrounding", // process idles between MCP calls under auto_stop_machines=suspend
+	"--disable-extensions",
+];
+
+const LAUNCH_OPTIONS = {
+	headless: true,
+	userAgent:
+		"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+	locale: "fi-FI",
+	args: CHROMIUM_ARGS,
+} as const;
+
+const BLOCKED_RESOURCE_TYPES = new Set(["image", "font", "media"]);
+
 function isBrowserDead(err: unknown): boolean {
 	if (!(err instanceof Error)) return false;
 	const msg = err.message.toLowerCase();
@@ -30,27 +52,30 @@ function isBrowserDead(err: unknown): boolean {
 	);
 }
 
+async function launchContext(): Promise<BrowserContext> {
+	const ctx = await chromium.launchPersistentContext(dataDir, LAUNCH_OPTIONS);
+	// Context-level so it survives page churn. Safe alongside the page.route in
+	// s-kaupat.ts extractHashes: a page route wins for matching URLs whichever
+	// order the two are registered in.
+	await ctx.route("**/*", (route) => {
+		const type = route.request().resourceType();
+		if (BLOCKED_RESOURCE_TYPES.has(type)) return route.abort();
+		return route.continue();
+	});
+	return ctx;
+}
+
 async function launch(): Promise<void> {
 	logger.info({ dataDir }, "Launching browser");
 	try {
-		context = await chromium.launchPersistentContext(dataDir, {
-			headless: true,
-			userAgent:
-				"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-			locale: "fi-FI",
-		});
+		context = await launchContext();
 	} catch (err) {
 		// Stale lock files or corrupted profile from unclean shutdown
 		logger.warn({ err }, "Browser launch failed, cleaning data dir and retrying");
 		if (existsSync(dataDir)) {
 			rmSync(dataDir, { recursive: true, force: true });
 		}
-		context = await chromium.launchPersistentContext(dataDir, {
-			headless: true,
-			userAgent:
-				"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-			locale: "fi-FI",
-		});
+		context = await launchContext();
 	}
 	logger.info("Browser launched");
 }
