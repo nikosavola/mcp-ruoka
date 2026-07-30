@@ -1,5 +1,11 @@
 primary_region = 'arn'
 
+# Must stay above [build]: bare keys after a table header belong to that table,
+# so kill_timeout placed lower parses as build.kill_timeout and Fly ignores it.
+# Set above the 15s internal drain deadline so the app finishes first.
+kill_signal = 'SIGTERM'
+kill_timeout = '20s'
+
 [build]
 
 [http_service]

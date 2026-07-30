@@ -159,21 +159,16 @@ export async function resetSession(): Promise<void> {
 	buildNumber = null;
 }
 
-async function shutdown(): Promise<void> {
+// Plain function, not a signal handler — the browser module can't see the HTTP
+// server, so the caller (src/index.ts) owns signal handling and drain ordering.
+export async function closeBrowser(): Promise<void> {
 	if (page && !page.isClosed()) {
-		await page.close();
+		await page.close().catch(() => {});
 	}
 	page = null;
 
 	if (context) {
-		await context.close();
+		await context.close().catch(() => {});
 	}
 	context = null;
 }
-
-function handleShutdown() {
-	shutdown().finally(() => process.exit(0));
-}
-
-process.on("SIGINT", handleShutdown);
-process.on("SIGTERM", handleShutdown);

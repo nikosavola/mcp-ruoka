@@ -16,13 +16,30 @@ import {
 } from "./auth.ts";
 import { warmup as warmupAlko } from "./browser/alko.ts";
 import { warmup as warmupSKaupat } from "./browser/s-kaupat.ts";
-import { getPage } from "./browser/session.ts";
+import { closeBrowser, getPage } from "./browser/session.ts";
 import { logger } from "./logger.ts";
 import { registerSearchTool } from "./tools/search.ts";
 import { registerStoresTool } from "./tools/stores.ts";
 
 const logoPath = join(import.meta.dirname, "..", "logo.png");
 const logoDataUri = `data:image/png;base64,${Buffer.from(await Bun.file(logoPath).arrayBuffer()).toString("base64")}`;
+
+// Fly sends SIGTERM on every deploy, so this must always finish (or be cut
+// short) well before Fly's kill_timeout escalates to SIGKILL.
+const SHUTDOWN_TIMEOUT_MS = 15_000;
+
+let shuttingDown = false;
+
+// Races the whole drain sequence (not just the browser close) against a
+// deadline, so a stuck in-flight request or a wedged Chromium can't block
+// exit forever. Guarded so a second signal during shutdown is a no-op.
+async function shutdownAndExit(signal: string, drain: () => Promise<void>): Promise<void> {
+	if (shuttingDown) return;
+	shuttingDown = true;
+	logger.info({ signal }, "Shutting down");
+	await Promise.race([drain(), Bun.sleep(SHUTDOWN_TIMEOUT_MS)]);
+	process.exit(0);
+}
 
 function createServer(): McpServer {
 	const server = new McpServer({
@@ -49,6 +66,14 @@ if (process.argv.includes("--stdio")) {
 	warmupAlko().catch((err) => {
 		logger.warn({ err }, "Alko pre-init failed (will retry on first request)");
 	});
+
+	const drain = async () => {
+		// server.close() closes the underlying transport too.
+		await server.close().catch(() => {});
+		await closeBrowser();
+	};
+	process.on("SIGINT", () => shutdownAndExit("SIGINT", drain));
+	process.on("SIGTERM", () => shutdownAndExit("SIGTERM", drain));
 } else {
 	startHttpServer();
 }
@@ -72,7 +97,7 @@ function startHttpServer() {
 		return entry.transport;
 	}
 
-	setInterval(() => {
+	const sessionExpiryInterval = setInterval(() => {
 		const cutoff = Date.now() - SESSION_TTL;
 		for (const [id, entry] of transports) {
 			if (entry.lastActivity < cutoff) {
@@ -279,7 +304,7 @@ function startHttpServer() {
 		return new Response("Method Not Allowed", { status: 405 });
 	}
 
-	Bun.serve({
+	const server = Bun.serve({
 		hostname: "0.0.0.0",
 		port,
 		idleTimeout: 120,
@@ -322,4 +347,17 @@ function startHttpServer() {
 	warmupAlko().catch((err) => {
 		logger.warn({ err }, "Alko pre-init failed (will retry on first request)");
 	});
+
+	const drain = async () => {
+		clearInterval(sessionExpiryInterval);
+		// Stop accepting new connections; false lets in-flight requests finish
+		// instead of dropping them (stop(true) would force-close immediately).
+		await server.stop(false);
+		for (const [, entry] of transports) {
+			entry.transport.close?.().catch(() => {});
+		}
+		await closeBrowser();
+	};
+	process.on("SIGINT", () => shutdownAndExit("SIGINT", drain));
+	process.on("SIGTERM", () => shutdownAndExit("SIGTERM", drain));
 }
