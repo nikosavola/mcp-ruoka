@@ -9,6 +9,21 @@ const CODE_TTL = 60_000; // 60 seconds in ms
 
 export const oauthEnabled = clientId.length > 0 && clientSecret.length > 0;
 
+const redirectUris = new Set(
+	(process.env.OAUTH_REDIRECT_URIS ?? "")
+		.split(",")
+		.map((s) => s.trim())
+		.filter(Boolean),
+);
+
+// Exact-match only: a prefix check would let "https://good.example/" match
+// "https://good.example.evil.com/".
+export function isAllowedRedirectUri(uri: string): boolean {
+	return redirectUris.has(uri);
+}
+
+export const redirectUriAllowlistConfigured = redirectUris.size > 0;
+
 function hmacSign(data: string): string {
 	return createHmac("sha256", clientSecret).update(data).digest("base64url");
 }

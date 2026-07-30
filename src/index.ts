@@ -7,9 +7,11 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import {
 	createAuthCode,
 	exchangeAuthCode,
+	isAllowedRedirectUri,
 	isKnownClientId,
 	issueAccessToken,
 	oauthEnabled,
+	redirectUriAllowlistConfigured,
 	secureEquals,
 	validateAccessToken,
 	validateClientCredentials,
@@ -90,6 +92,11 @@ function startHttpServer() {
 	if (!authToken && !oauthEnabled) {
 		logger.warn("No authentication configured — running without auth");
 	}
+	if (oauthEnabled && !redirectUriAllowlistConfigured) {
+		logger.warn(
+			"OAuth is enabled but OAUTH_REDIRECT_URIS is empty — /authorize will reject all requests",
+		);
+	}
 
 	function checkAuth(req: Request): boolean {
 		if (!authToken && !oauthEnabled) return true;
@@ -154,13 +161,23 @@ function startHttpServer() {
 		if (!isKnownClientId(id)) {
 			return Response.json({ error: "invalid_client" }, { status: 401 });
 		}
+		if (!isAllowedRedirectUri(redirectUri)) {
+			return Response.json({ error: "invalid_request" }, { status: 400 });
+		}
+
+		let redirect: URL;
+		try {
+			redirect = new URL(redirectUri);
+		} catch {
+			return Response.json({ error: "invalid_request" }, { status: 400 });
+		}
+
 		const code = createAuthCode({
 			codeChallenge,
 			codeChallengeMethod,
 			redirectUri,
 			clientId: id,
 		});
-		const redirect = new URL(redirectUri);
 		redirect.searchParams.set("code", code);
 		if (state) redirect.searchParams.set("state", state);
 		return Response.redirect(redirect.toString(), 302);
