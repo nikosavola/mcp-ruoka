@@ -11,6 +11,15 @@ const BlockedResponseSchema = z.object({
 	_body: z.string(),
 });
 
+// A non-JSON or error response that isn't a Cloudflare challenge. Kept distinct
+// from BlockedResponseSchema so callers don't pay for a full session reset
+// (browser relaunch, dropped Cloudflare clearance) diagnosing something else.
+const UnexpectedResponseSchema = z.object({
+	_unexpected: z.literal(true),
+	_status: z.number(),
+	_body: z.string(),
+});
+
 const ApiProductSchema = z.object({
 	id: z.string(),
 	product: z.object({
@@ -51,7 +60,11 @@ const ApiSearchResponseSchema = z.object({
 	error: z.object({ message: z.string() }).optional(),
 });
 
-const SearchEvalResultSchema = z.union([BlockedResponseSchema, ApiSearchResponseSchema]);
+const SearchEvalResultSchema = z.union([
+	BlockedResponseSchema,
+	UnexpectedResponseSchema,
+	ApiSearchResponseSchema,
+]);
 type SearchEvalResult = z.infer<typeof SearchEvalResultSchema>;
 
 const ApiStoreSchema = z.object({
@@ -67,13 +80,23 @@ const ApiStoresResponseSchema = z.object({
 	results: z.array(ApiStoreSchema).optional(),
 });
 
-const StoresEvalResultSchema = z.union([BlockedResponseSchema, ApiStoresResponseSchema]);
+const StoresEvalResultSchema = z.union([
+	BlockedResponseSchema,
+	UnexpectedResponseSchema,
+	ApiStoresResponseSchema,
+]);
 type StoresEvalResult = z.infer<typeof StoresEvalResultSchema>;
 
 function isBlocked(
 	data: SearchEvalResult | StoresEvalResult,
 ): data is z.infer<typeof BlockedResponseSchema> {
 	return "_blocked" in data;
+}
+
+function isUnexpectedResponse(
+	data: SearchEvalResult | StoresEvalResult,
+): data is z.infer<typeof UnexpectedResponseSchema> {
+	return "_unexpected" in data;
 }
 
 function parseProduct(item: z.infer<typeof ApiProductSchema>): Product {
@@ -94,13 +117,34 @@ function parseProduct(item: z.infer<typeof ApiProductSchema>): Product {
 	};
 }
 
+// getPage() performs navigation and resolves the build number as a side
+// effect, so the invariant is "call getPage(), then read the build number" —
+// there is no independent way to obtain it. A null result here means
+// navigation genuinely didn't resolve one, not that we forgot to look.
+function resolveBuildNumber(fromSession: string | null): string {
+	if (fromSession) return fromSession;
+
+	const fallback = process.env.K_RUOKA_BUILD_NUMBER;
+	if (fallback) {
+		logger.warn(
+			{ fallback },
+			"K-Ruoka build number unavailable from session, using K_RUOKA_BUILD_NUMBER env fallback",
+		);
+		return fallback;
+	}
+
+	throw new Error(
+		"K-Ruoka build number unavailable: navigation did not resolve one and K_RUOKA_BUILD_NUMBER is not set",
+	);
+}
+
 async function fetchSearchApi(
 	query: string,
 	storeId: string,
 	limit: number,
 ): Promise<SearchEvalResult> {
 	const page = await getPage();
-	const buildNumber = getBuildNumber();
+	const buildNumber = resolveBuildNumber(getBuildNumber());
 
 	const raw = await page.evaluate(
 		async ({
@@ -133,13 +177,19 @@ async function fetchSearchApi(
 				signal: AbortSignal.timeout(timeout),
 			});
 			const body = await res.text();
-			if (res.status === 403 || body.includes("cf-challenge")) {
+			const isCloudflareChallenge =
+				res.status === 403 ||
+				body.includes("cf-challenge") ||
+				body.includes("cdn-cgi/challenge-platform") ||
+				body.includes("Just a moment") ||
+				body.includes("Attention Required");
+			if (isCloudflareChallenge) {
 				return { _blocked: true, _status: res.status, _body: body };
 			}
 			try {
 				return JSON.parse(body);
 			} catch {
-				return { _blocked: true, _status: res.status, _body: body };
+				return { _unexpected: true, _status: res.status, _body: body };
 			}
 		},
 		{ query, storeId, limit, buildNumber, timeout: API_TIMEOUT },
@@ -159,13 +209,19 @@ async function fetchStoresApi(): Promise<StoresEvalResult> {
 	const raw = await page.evaluate(async (timeout: number) => {
 		const res = await fetch("/kr-api/stores", { signal: AbortSignal.timeout(timeout) });
 		const body = await res.text();
-		if (res.status === 403 || body.includes("cf-challenge")) {
+		const isCloudflareChallenge =
+			res.status === 403 ||
+			body.includes("cf-challenge") ||
+			body.includes("cdn-cgi/challenge-platform") ||
+			body.includes("Just a moment") ||
+			body.includes("Attention Required");
+		if (isCloudflareChallenge) {
 			return { _blocked: true, _status: res.status, _body: body };
 		}
 		try {
 			return JSON.parse(body);
 		} catch {
-			return { _blocked: true, _status: res.status, _body: body };
+			return { _unexpected: true, _status: res.status, _body: body };
 		}
 	}, API_TIMEOUT);
 
@@ -193,6 +249,16 @@ export async function searchProducts(
 		if (isBlocked(data)) {
 			throw new Error("Blocked by Cloudflare after session reset");
 		}
+	}
+
+	if (isUnexpectedResponse(data)) {
+		logger.warn(
+			{ status: data._status, body: data._body.slice(0, 300) },
+			"Unexpected K-Ruoka search response",
+		);
+		throw new Error(
+			`Unexpected K-Ruoka search response (status ${data._status}): ${data._body.slice(0, 300)}`,
+		);
 	}
 
 	if (data.error) {
@@ -224,6 +290,16 @@ export async function getStores(city?: string): Promise<Store[]> {
 		if (isBlocked(data)) {
 			throw new Error("Blocked by Cloudflare after session reset");
 		}
+	}
+
+	if (isUnexpectedResponse(data)) {
+		logger.warn(
+			{ status: data._status, body: data._body.slice(0, 300) },
+			"Unexpected K-Ruoka stores response",
+		);
+		throw new Error(
+			`Unexpected K-Ruoka stores response (status ${data._status}): ${data._body.slice(0, 300)}`,
+		);
 	}
 
 	let stores: Store[] = (data.results ?? [])
