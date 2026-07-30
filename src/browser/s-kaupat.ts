@@ -2,6 +2,7 @@ import * as z from "zod/v4";
 import { logger } from "../logger.ts";
 import type { Product, SearchResult, Store } from "../types.ts";
 import { getContext } from "./session.ts";
+import { createSingleFlight } from "./single-flight.ts";
 import { StoreCache } from "./store-cache.ts";
 
 const ORIGIN = "https://www.s-kaupat.fi";
@@ -15,12 +16,20 @@ const ExtensionsParamSchema = z.object({
 });
 
 const hashCache = new Map<string, string>();
-let extractPromise: Promise<void> | null = null;
+const runExtraction = createSingleFlight<void>();
 
 async function extractHashes(): Promise<void> {
 	logger.info("Extracting S-Kaupat persisted query hashes");
 	const ctx = await getContext();
 	const page = await ctx.newPage();
+
+	// Tracks what *this* extraction call captured, separately from the shared
+	// hashCache — a concurrent caller can evict a key from hashCache (see
+	// searchProducts/fetchAllStores below) while this extraction is still running.
+	// The success check at the end must reflect what this run actually captured,
+	// not the shared map's current state, or an unrelated eviction can make a
+	// successful extraction falsely report failure and reject every awaiter.
+	const captured = new Set<string>();
 
 	const waiters = new Map<string, () => void>();
 	function waitForHash(op: string): Promise<void> {
@@ -39,6 +48,7 @@ async function extractHashes(): Promise<void> {
 					const result = ExtensionsParamSchema.safeParse(JSON.parse(ext));
 					if (result.success) {
 						hashCache.set(op, result.data.persistedQuery.sha256Hash);
+						captured.add(op);
 						logger.debug({ op }, "Captured persisted query hash");
 						waiters.get(op)?.();
 					}
@@ -86,32 +96,21 @@ async function extractHashes(): Promise<void> {
 		await page.close();
 	}
 
-	const ops = [...hashCache.keys()];
-	logger.info({ operations: ops }, "S-Kaupat hashes extracted");
+	logger.info({ operations: [...captured] }, "S-Kaupat hashes extracted");
 
-	if (!hashCache.has("RemoteFilteredProducts")) {
+	if (!captured.has("RemoteFilteredProducts")) {
 		throw new Error("Failed to extract RemoteFilteredProducts hash");
 	}
 }
 
 export async function warmup(): Promise<void> {
 	if (hashCache.size > 0) return;
-	if (!extractPromise) {
-		extractPromise = extractHashes().finally(() => {
-			extractPromise = null;
-		});
-	}
-	await extractPromise;
+	await runExtraction(extractHashes);
 }
 
 async function getHash(operationName: string): Promise<string> {
 	if (!hashCache.has(operationName)) {
-		if (!extractPromise) {
-			extractPromise = extractHashes().finally(() => {
-				extractPromise = null;
-			});
-		}
-		await extractPromise;
+		await runExtraction(extractHashes);
 	}
 	const hash = hashCache.get(operationName);
 	if (!hash) throw new Error(`S-Kaupat persisted query hash not found for: ${operationName}`);
@@ -243,7 +242,10 @@ export async function searchProducts(
 
 	if (PersistedQueryNotFoundSchema.safeParse(raw).success) {
 		logger.warn("Persisted query hash expired, re-extracting");
-		hashCache.clear();
+		// Evict only this op, not the whole cache — a concurrent caller's
+		// still-valid RemoteStoreSearch hash shouldn't be forced through a
+		// redundant (expensive, real-browser) re-extraction.
+		hashCache.delete("RemoteFilteredProducts");
 		hash = await getHash("RemoteFilteredProducts");
 		raw = await fetchProducts(query, storeId, limit, hash);
 	}
@@ -410,7 +412,8 @@ async function fetchAllStores(query: string | null): Promise<StorePageResult> {
 	} catch (err) {
 		if (err instanceof Error && err.message === "PERSISTED_QUERY_NOT_FOUND") {
 			logger.warn("Store search hash expired, re-extracting");
-			hashCache.clear();
+			// Evict only this op — see the matching comment in searchProducts().
+			hashCache.delete("RemoteStoreSearch");
 			hash = await getHash("RemoteStoreSearch");
 			return fetchAllStoresWithHash(query, hash);
 		}

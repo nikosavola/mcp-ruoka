@@ -14,6 +14,10 @@ const SESSION_REFRESH_MS = 25 * 60 * 1000;
 let sessionCookies: string | null = null;
 let sessionCreatedAt = 0;
 let bootstrapPromise: Promise<void> | null = null;
+// Bumped every time bootstrapSession() lands a new session. Lets a 401 handler tell
+// whether the session it's holding is still the one currently in use, or whether a
+// concurrent caller already refreshed it after this request's cookies were captured.
+let sessionGeneration = 0;
 
 const CsrfResponseSchema = z.object({
 	csrfToken: z.string(),
@@ -75,11 +79,17 @@ async function bootstrapSession(): Promise<void> {
 
 	sessionCookies = cookieHeader(jar);
 	sessionCreatedAt = Date.now();
+	sessionGeneration++;
 
 	logger.info("Alko guest session established");
 }
 
-async function ensureSession(): Promise<string> {
+interface Session {
+	cookies: string;
+	generation: number;
+}
+
+async function ensureSession(): Promise<Session> {
 	if (!sessionCookies || Date.now() - sessionCreatedAt > SESSION_REFRESH_MS) {
 		if (!bootstrapPromise) {
 			bootstrapPromise = bootstrapSession().finally(() => {
@@ -89,7 +99,7 @@ async function ensureSession(): Promise<string> {
 		await bootstrapPromise;
 	}
 	if (!sessionCookies) throw new Error("Alko session bootstrap failed");
-	return sessionCookies;
+	return { cookies: sessionCookies, generation: sessionGeneration };
 }
 
 export async function warmup(): Promise<void> {
@@ -107,21 +117,27 @@ async function alkoFetch(
 	headers?: Record<string, string>,
 	body?: string,
 ): Promise<Response> {
-	const cookies = await ensureSession();
+	const session = await ensureSession();
 	const response = await fetch(url, {
 		method,
-		headers: { ...defaultHeaders, Cookie: cookies, ...headers },
+		headers: { ...defaultHeaders, Cookie: session.cookies, ...headers },
 		body,
 		signal: AbortSignal.timeout(API_TIMEOUT),
 	});
 
 	if (response.status === 401 || response.status === 403) {
 		logger.warn({ status: response.status }, "Alko session expired, refreshing");
-		sessionCookies = null;
-		const freshCookies = await ensureSession();
+		// Only invalidate if nobody has refreshed since these cookies were captured —
+		// otherwise a concurrent caller already bootstrapped a newer session (one this
+		// request never even tried), and nulling it here would just discard that and
+		// force a redundant bootstrap.
+		if (session.generation === sessionGeneration) {
+			sessionCookies = null;
+		}
+		const fresh = await ensureSession();
 		const retry = await fetch(url, {
 			method,
-			headers: { ...defaultHeaders, Cookie: freshCookies, ...headers },
+			headers: { ...defaultHeaders, Cookie: fresh.cookies, ...headers },
 			body,
 			signal: AbortSignal.timeout(API_TIMEOUT),
 		});

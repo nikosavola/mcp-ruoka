@@ -4,6 +4,7 @@ import type { BrowserContext, Page } from "playwright";
 import { chromium } from "playwright-extra";
 import StealthPlugin from "puppeteer-extra-plugin-stealth";
 import { logger } from "../logger.ts";
+import { createSingleFlight } from "./single-flight.ts";
 
 chromium.use(StealthPlugin());
 
@@ -154,7 +155,23 @@ export function getBuildNumber(): string | null {
 	return buildNumber;
 }
 
+// Unguarded, this ran concurrently for every caller blocked by Cloudflare at once:
+// double context.close() and double rmSync (demonstrated in session.test.ts).
+// Single-flighted like launch()/doInitialize() so overlapping callers share one reset
+// instead of each tearing down the same state.
+//
+// This does NOT close the sequential "worse ordering" case from the issue: caller A's
+// resetSession() finishes, A calls launch() and writes a fresh profile, then a *later*
+// (not concurrent — single-flight only dedupes overlapping calls) resetSession() from
+// caller B rmSyncs that fresh profile out from under it. Not demonstrated or fixed
+// here; would need generation-tagging launch()'s writes too.
+const singleFlightReset = createSingleFlight<void>();
+
 export async function resetSession(): Promise<void> {
+	return singleFlightReset(doResetSession);
+}
+
+async function doResetSession(): Promise<void> {
 	logger.warn("Resetting browser session");
 	if (page && !page.isClosed()) {
 		await page.close().catch(() => {});
@@ -175,21 +192,16 @@ export async function resetSession(): Promise<void> {
 	buildNumberAttempted = false;
 }
 
-async function shutdown(): Promise<void> {
+// Plain function, not a signal handler — the browser module can't see the HTTP
+// server, so the caller (src/index.ts) owns signal handling and drain ordering.
+export async function closeBrowser(): Promise<void> {
 	if (page && !page.isClosed()) {
-		await page.close();
+		await page.close().catch(() => {});
 	}
 	page = null;
 
 	if (context) {
-		await context.close();
+		await context.close().catch(() => {});
 	}
 	context = null;
 }
-
-function handleShutdown() {
-	shutdown().finally(() => process.exit(0));
-}
-
-process.on("SIGINT", handleShutdown);
-process.on("SIGTERM", handleShutdown);
