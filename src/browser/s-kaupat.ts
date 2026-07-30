@@ -132,7 +132,7 @@ const PricingSchema = z.object({
 	campaignPrice: z.number().nullable(),
 });
 
-const SKaupatProductSchema = z.object({
+export const SKaupatProductSchema = z.object({
 	name: z.string(),
 	ean: z.string(),
 	price: z.number().nullable(),
@@ -146,11 +146,11 @@ const SKaupatProductSchema = z.object({
 	hierarchyPath: z.array(HierarchyItemSchema),
 });
 
-const ProductListItemSchema = z.object({
+export const ProductListItemSchema = z.object({
 	product: SKaupatProductSchema,
 });
 
-const SearchResponseSchema = z.object({
+export const SearchResponseSchema = z.object({
 	data: z.object({
 		store: z.object({
 			products: z.object({
@@ -175,7 +175,7 @@ function buildImageUrl(urlTemplate: string): string {
 	return urlTemplate.replace("{MODIFIERS}", "w_200,h_200").replace("{EXTENSION}", "png");
 }
 
-function mapProduct(item: z.infer<typeof ProductListItemSchema>): Product {
+export function mapProduct(item: z.infer<typeof ProductListItemSchema>): Product {
 	const p = item.product;
 	const { comparisonPrice, comparisonUnit } = p.pricing;
 

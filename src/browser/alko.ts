@@ -133,7 +133,7 @@ async function alkoFetch(
 	return response;
 }
 
-const AlkoProductSchema = z.object({
+export const AlkoProductSchema = z.object({
 	id: z.string(),
 	name: z.string(),
 	price: z.number().nullable(),
@@ -144,7 +144,7 @@ const AlkoProductSchema = z.object({
 	storeId: z.array(z.string()).optional(),
 });
 
-const ProductSearchResponseSchema = z.object({
+export const ProductSearchResponseSchema = z.object({
 	"@odata.count": z.number().optional(),
 	value: z.array(AlkoProductSchema),
 });
@@ -153,7 +153,7 @@ function buildImageUrl(sku: string): string {
 	return `https://images.alko.fi/images/cs_srgb,f_auto,t_products/cdn/${sku}/${sku}.jpg`;
 }
 
-function mapProduct(item: z.infer<typeof AlkoProductSchema>): Product {
+export function mapProduct(item: z.infer<typeof AlkoProductSchema>): Product {
 	// Alko API returns volume in liters (e.g., 0.75 for 750ml)
 	const pricePerLiter =
 		item.price != null && item.volume

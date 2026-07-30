@@ -1,4 +1,4 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -7,9 +7,12 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import {
 	createAuthCode,
 	exchangeAuthCode,
+	isAllowedRedirectUri,
 	isKnownClientId,
 	issueAccessToken,
 	oauthEnabled,
+	redirectUriAllowlistConfigured,
+	secureEquals,
 	validateAccessToken,
 	validateClientCredentials,
 	validateRefreshToken,
@@ -89,6 +92,11 @@ function startHttpServer() {
 	if (!authToken && !oauthEnabled) {
 		logger.warn("No authentication configured — running without auth");
 	}
+	if (oauthEnabled && !redirectUriAllowlistConfigured) {
+		logger.warn(
+			"OAuth is enabled but OAUTH_REDIRECT_URIS is empty — /authorize will reject all requests",
+		);
+	}
 
 	function checkAuth(req: Request): boolean {
 		if (!authToken && !oauthEnabled) return true;
@@ -97,11 +105,7 @@ function startHttpServer() {
 		if (!header?.startsWith("Bearer ")) return false;
 		const token = header.slice(7);
 
-		if (
-			authToken &&
-			token.length === authToken.length &&
-			timingSafeEqual(Buffer.from(token), Buffer.from(authToken))
-		) {
+		if (authToken && secureEquals(token, authToken)) {
 			return true;
 		}
 		return oauthEnabled && validateAccessToken(token);
@@ -157,6 +161,16 @@ function startHttpServer() {
 		if (!isKnownClientId(id)) {
 			return Response.json({ error: "invalid_client" }, { status: 401 });
 		}
+		if (!isAllowedRedirectUri(redirectUri)) {
+			return Response.json({ error: "invalid_request" }, { status: 400 });
+		}
+
+		let redirect: URL;
+		try {
+			redirect = new URL(redirectUri);
+		} catch {
+			return Response.json({ error: "invalid_request" }, { status: 400 });
+		}
 
 		const code = createAuthCode({
 			codeChallenge,
@@ -164,7 +178,6 @@ function startHttpServer() {
 			redirectUri,
 			clientId: id,
 		});
-		const redirect = new URL(redirectUri);
 		redirect.searchParams.set("code", code);
 		if (state) redirect.searchParams.set("state", state);
 		return Response.redirect(redirect.toString(), 302);
@@ -236,7 +249,15 @@ function startHttpServer() {
 				);
 			}
 
-			const body = await req.json();
+			let body: unknown;
+			try {
+				body = await req.json();
+			} catch {
+				return Response.json(
+					{ jsonrpc: "2.0", error: { code: -32700, message: "Parse error" }, id: null },
+					{ status: 400 },
+				);
+			}
 			if (!isInitializeRequest(body)) {
 				return Response.json(
 					{ jsonrpc: "2.0", error: { code: -32600, message: "Invalid request" }, id: null },
@@ -284,29 +305,38 @@ function startHttpServer() {
 		port,
 		idleTimeout: 120,
 		async fetch(req: Request): Promise<Response> {
-			const url = new URL(req.url);
-			logger.debug({ method: req.method, path: url.pathname }, "Incoming request");
+			try {
+				const url = new URL(req.url);
+				logger.debug({ method: req.method, path: url.pathname }, "Incoming request");
 
-			if (oauthEnabled) {
-				const oauthResponse = await handleOAuthRoutes(req, url);
-				if (oauthResponse) return oauthResponse;
-			}
-
-			if (url.pathname === "/logo.png") return new Response(Bun.file(logoPath));
-			if (url.pathname !== "/mcp") return new Response("Not Found", { status: 404 });
-
-			if (!checkAuth(req)) {
-				logger.warn({ method: req.method, path: url.pathname }, "Auth rejected");
-				const headers: Record<string, string> = {};
 				if (oauthEnabled) {
-					const base = getBaseUrl(req);
-					headers["WWW-Authenticate"] =
-						`Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"`;
+					const oauthResponse = await handleOAuthRoutes(req, url);
+					if (oauthResponse) return oauthResponse;
 				}
-				return new Response(null, { status: 401, headers });
-			}
 
-			return handleMcp(req);
+				if (url.pathname === "/logo.png") return new Response(Bun.file(logoPath));
+				if (url.pathname !== "/mcp") return new Response("Not Found", { status: 404 });
+
+				if (!checkAuth(req)) {
+					logger.warn({ method: req.method, path: url.pathname }, "Auth rejected");
+					const headers: Record<string, string> = {};
+					if (oauthEnabled) {
+						const base = getBaseUrl(req);
+						headers["WWW-Authenticate"] =
+							`Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"`;
+					}
+					return new Response(null, { status: 401, headers });
+				}
+
+				return await handleMcp(req);
+			} catch (err) {
+				logger.error({ err }, "Unhandled request error");
+				return new Response("Internal Server Error", { status: 500 });
+			}
+		},
+		error(err) {
+			logger.error({ err }, "Unhandled server error");
+			return new Response("Internal Server Error", { status: 500 });
 		},
 	});
 
