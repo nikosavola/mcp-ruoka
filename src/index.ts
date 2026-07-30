@@ -4,6 +4,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import pkg from "../package.json" with { type: "json" };
 import {
 	createAuthCode,
 	exchangeAuthCode,
@@ -27,7 +28,7 @@ const logoDataUri = `data:image/png;base64,${Buffer.from(await Bun.file(logoPath
 function createServer(): McpServer {
 	const server = new McpServer({
 		name: "mcp-ruoka",
-		version: "0.2.0",
+		version: pkg.version,
 		icons: [{ src: logoDataUri, mimeType: "image/png", sizes: ["512x512"] }],
 	});
 	registerSearchTool(server);

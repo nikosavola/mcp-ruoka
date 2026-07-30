@@ -1,5 +1,6 @@
 {
 	"name": "mcp-ruoka",
+	"version": "0.2.0",
 	"module": "src/index.ts",
 	"type": "module",
 	"private": true,
