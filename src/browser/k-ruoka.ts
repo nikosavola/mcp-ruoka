@@ -2,6 +2,7 @@ import * as z from "zod/v4";
 import { logger } from "../logger.ts";
 import type { Product, SearchResult, Store } from "../types.ts";
 import { getBuildNumber, getPage, resetSession } from "./session.ts";
+import { StoreCache } from "./store-cache.ts";
 
 const API_TIMEOUT = 30_000;
 
@@ -278,8 +279,10 @@ export async function searchProducts(
 	};
 }
 
-export async function getStores(city?: string): Promise<Store[]> {
-	logger.info({ city: city ?? "all" }, "Fetching K-Ruoka stores");
+const storeCache = new StoreCache("k-ruoka");
+
+async function fetchAllStores(): Promise<Store[]> {
+	logger.info("Fetching K-Ruoka stores");
 
 	let data = await fetchStoresApi();
 
@@ -302,7 +305,7 @@ export async function getStores(city?: string): Promise<Store[]> {
 		);
 	}
 
-	let stores: Store[] = (data.results ?? [])
+	return (data.results ?? [])
 		.filter((s) => s.isWebStore)
 		.map((s) => ({
 			id: s.id,
@@ -310,13 +313,21 @@ export async function getStores(city?: string): Promise<Store[]> {
 			chain: "k-ruoka" as const,
 			location: s.location,
 		}));
+}
 
+export async function getStores(city?: string): Promise<Store[]> {
+	const stores = await storeCache.get("all", async () => {
+		const list = await fetchAllStores();
+		return { stores: list, cacheable: true };
+	});
+
+	let filtered = stores;
 	if (city) {
 		const lower = city.toLowerCase();
-		stores = stores.filter((s) => s.location.toLowerCase().includes(lower));
+		filtered = stores.filter((s) => s.location.toLowerCase().includes(lower));
 	}
 
-	logger.info({ city: city ?? "all", storeCount: stores.length }, "K-Ruoka stores fetched");
+	logger.info({ city: city ?? "all", storeCount: filtered.length }, "K-Ruoka stores fetched");
 
-	return stores;
+	return filtered;
 }

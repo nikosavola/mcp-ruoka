@@ -2,6 +2,7 @@ import * as z from "zod/v4";
 import { logger } from "../logger.ts";
 import type { Product, SearchResult, Store } from "../types.ts";
 import { getContext } from "./session.ts";
+import { StoreCache } from "./store-cache.ts";
 
 const ORIGIN = "https://www.s-kaupat.fi";
 const API_URL = "https://api.s-kaupat.fi/";
@@ -295,8 +296,6 @@ const StoreSearchResponseSchema = z.object({
 	}),
 });
 
-let allStoresCache: Store[] | null = null;
-
 async function fetchStoreSearchPage(
 	query: string | null,
 	cursor: string | null,
@@ -334,16 +333,29 @@ async function fetchStoreSearchPage(
 	return StoreSearchResponseSchema.parse(raw);
 }
 
+// Page size isn't visible in the API response, so this is a cap in unknown units.
+// It's only a backstop - the loop's real termination condition is totalCount.
 const MAX_STORE_PAGES = 50;
 
-async function fetchAllStoresWithHash(query: string | null, hash: string): Promise<Store[]> {
+interface StorePageResult {
+	stores: Store[];
+	complete: boolean;
+}
+
+async function fetchAllStoresWithHash(
+	query: string | null,
+	hash: string,
+): Promise<StorePageResult> {
 	const stores: Store[] = [];
 	let cursor: string | null = null;
 	let pages = 0;
+	let totalCount = 0;
+	let stalled = false;
 
 	do {
 		const parsed = await fetchStoreSearchPage(query, cursor, hash);
 		const result = parsed.data.searchStores;
+		totalCount = result.totalCount;
 
 		for (const s of result.stores) {
 			stores.push({
@@ -353,15 +365,44 @@ async function fetchAllStoresWithHash(query: string | null, hash: string): Promi
 				location: s.location.address.postcodeName.default,
 			});
 		}
+		pages++;
+
+		if (result.cursor !== null && result.cursor === cursor) {
+			logger.warn(
+				{ cursor, pages, fetched: stores.length, totalCount },
+				"S-Kaupat store search cursor did not advance, stopping pagination",
+			);
+			stalled = true;
+			break;
+		}
 
 		cursor = result.cursor;
-		pages++;
-	} while (cursor && pages < MAX_STORE_PAGES);
+	} while (cursor && stores.length < totalCount && pages < MAX_STORE_PAGES);
 
-	return stores;
+	// Termination reason decides completeness, not row-count arithmetic: a natural
+	// end (cursor null) is complete even if totalCount doesn't match exactly
+	// (e.g. server-side filtering), so a mismatch there doesn't poison the cache.
+	const complete = !stalled && (cursor === null || stores.length >= totalCount);
+
+	if (!complete && !stalled) {
+		logger.warn(
+			{ pages, fetched: stores.length, totalCount },
+			"S-Kaupat store pagination hit page cap, result is partial",
+		);
+	}
+	if (cursor === null && stores.length < totalCount) {
+		logger.warn(
+			{ fetched: stores.length, totalCount },
+			"S-Kaupat store search returned fewer stores than totalCount",
+		);
+	}
+
+	return { stores, complete };
 }
 
-async function fetchAllStores(query: string | null): Promise<Store[]> {
+async function fetchAllStores(query: string | null): Promise<StorePageResult> {
+	logger.info({ query: query ?? "all" }, "Fetching S-Kaupat stores");
+
 	let hash = await getHash("RemoteStoreSearch");
 
 	try {
@@ -377,19 +418,25 @@ async function fetchAllStores(query: string | null): Promise<Store[]> {
 	}
 }
 
+// City queries stay server-side (rather than fetching everything and filtering
+// locally like the other two chains) because store `location` here is
+// postcodeName.default, which isn't verified to be equivalent to the city name
+// the server's `query` param matches against. Switching to local filtering could
+// silently drop results for cities where those differ. Each city gets its own
+// cache key/TTL/single-flight instead.
+const storesCache = new StoreCache("s-kaupat");
+
 export async function getStores(city?: string): Promise<Store[]> {
-	if (city) {
-		logger.info({ city }, "Fetching S-Kaupat stores");
-		const stores = await fetchAllStores(city);
-		logger.info({ city, storeCount: stores.length }, "S-Kaupat stores fetched");
-		return stores;
-	}
+	const key = city ?? "__all__";
 
-	if (!allStoresCache) {
-		logger.info("Fetching all S-Kaupat stores");
-		allStoresCache = await fetchAllStores(null);
-		logger.info({ storeCount: allStoresCache.length }, "S-Kaupat stores fetched");
-	}
+	const stores = await storesCache.get(key, async () => {
+		const { stores, complete } = await fetchAllStores(city ?? null);
+		// A known-partial result isn't cached so the next call retries instead of
+		// permanently serving a truncated store list.
+		return { stores, cacheable: complete };
+	});
 
-	return allStoresCache;
+	logger.info({ city: city ?? "all", storeCount: stores.length }, "S-Kaupat stores fetched");
+
+	return stores;
 }

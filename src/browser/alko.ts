@@ -1,6 +1,7 @@
 import * as z from "zod/v4";
 import { logger } from "../logger.ts";
 import type { Product, SearchResult, Store } from "../types.ts";
+import { StoreCache } from "./store-cache.ts";
 
 const BASE_URL = "https://www.alko.fi";
 const API_TIMEOUT = 15_000;
@@ -233,34 +234,41 @@ const StoresResponseSchema = z.object({
 	data: z.array(AlkoStoreSchema),
 });
 
-let storeCache: Store[] | null = null;
+const storeCache = new StoreCache("alko");
+
+async function fetchAllStores(): Promise<Store[]> {
+	logger.info("Fetching Alko stores");
+
+	const response = await alkoFetch(`${BASE_URL}/api/stores`, "GET");
+	if (!response.ok) {
+		throw new Error(`Alko stores API HTTP ${response.status}`);
+	}
+
+	const raw = await response.json();
+	const parsed = StoresResponseSchema.parse(raw);
+
+	const stores = parsed.data.map((s) => ({
+		id: s.id,
+		name: s.name,
+		chain: "alko" as const,
+		location: s.city,
+	}));
+
+	logger.info({ storeCount: stores.length }, "Alko stores fetched");
+
+	return stores;
+}
 
 export async function getStores(city?: string): Promise<Store[]> {
-	if (!storeCache) {
-		logger.info("Fetching Alko stores");
-
-		const response = await alkoFetch(`${BASE_URL}/api/stores`, "GET");
-		if (!response.ok) {
-			throw new Error(`Alko stores API HTTP ${response.status}`);
-		}
-
-		const raw = await response.json();
-		const parsed = StoresResponseSchema.parse(raw);
-
-		storeCache = parsed.data.map((s) => ({
-			id: s.id,
-			name: s.name,
-			chain: "alko" as const,
-			location: s.city,
-		}));
-
-		logger.info({ storeCount: storeCache.length }, "Alko stores fetched");
-	}
+	const stores = await storeCache.get("all", async () => {
+		const list = await fetchAllStores();
+		return { stores: list, cacheable: true };
+	});
 
 	if (city) {
 		const lower = city.toLowerCase();
-		return storeCache.filter((s) => s.location.toLowerCase().includes(lower));
+		return stores.filter((s) => s.location.toLowerCase().includes(lower));
 	}
 
-	return storeCache;
+	return stores;
 }
