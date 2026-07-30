@@ -5,6 +5,14 @@ dist
 .env.*
 !.env.example
 .git
+.jj
 screenshots
 snapshots
 .playwright-cli
+docs
+*.png
+!logo.png
+README.md
+CLAUDE.md
+fly.example.toml
+.mcp.json
