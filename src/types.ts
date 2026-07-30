@@ -20,6 +20,9 @@ export interface Store {
 
 export interface SearchResult {
 	products: Product[];
+	// Best-effort per chain, not a uniform match count: S-Kaupat and Alko
+	// report the real API total, but K-Ruoka's search response has no total
+	// field, so its totalCount just equals products.length (the page size).
 	totalCount: number;
 	query: string;
 	storeId: string | null;

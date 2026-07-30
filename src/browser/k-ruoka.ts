@@ -205,6 +205,7 @@ export async function searchProducts(
 
 	return {
 		products,
+		// No total field in the K-Ruoka response to extract; see SearchResult.totalCount.
 		totalCount: products.length,
 		query,
 		storeId,
